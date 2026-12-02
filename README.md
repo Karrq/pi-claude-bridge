@@ -72,6 +72,33 @@ Create `~/.pi/agent/claude-bridge.json`
 - `plan` - set to `"max"` on a Max (or Team Premium/Enterprise) plan to run Opus 4.6 with 1M context (default `"pro"`).
 - `longContextExtraUsage` - set to `true` to run Opus 4.6 (on Pro) and Sonnet 4.6 with 1M context, billed through Extra Usage.
 
+### Cache warming
+
+Optional `cacheWarming` section in `~/.pi/agent/claude-bridge.json`:
+
+```json
+{
+  "cacheWarming": { "enabled": true, "windowMinutes": 360, "refreshMinutes": 54 }
+}
+```
+
+- `enabled` (default `false`) — keep the shared Claude Code prompt cache warm between turns. Claude Code writes 1-hour caches, but pi's native warmer stops after 30 idle minutes, so without this a session left alone for an hour pays a full cache write on the next turn. While enabled the bridge takes warming over (pi's native warmer is vetoed) and re-sends the last real turn's request against a forked, non-persisted copy of the session every `refreshMinutes`, for up to `windowMinutes` after that turn. While disabled, pi's own warmer is completely untouched.
+- `windowMinutes` (default `360`) — how long after the last real turn to keep refreshing.
+- `refreshMinutes` (default `54`) — refresh cadence; keep it under the 60-minute cache lifetime. 54 matches the 90% margin pi's own warmer uses.
+- `minPromptTokens` (default `50000`) — don't warm prompts smaller than this; the read costs more than it saves.
+- `continuationProbability` (default `0.3`) — estimated chance that a real turn arrives before the cache expires. It weights the expected-savings gate.
+- `minExpectedSavings` (default `0.05`) — skip a refresh whose expected dollar saving is below this.
+- `maxReplays` (default `8`) — hard cap on refreshes per window, a quota guard.
+- `notify` (default `true`) — show a toast on each successful refresh carrying the window's run count (`x3 this window`), the cost of keeping the cache warm for that refresh and the window's running total, and the cost of letting it go cold; the same numbers are written to a `claude-bridge:cache-warm` session entry for auditing. Set to `false` to keep warming silent. A diverged prefix or a failed probe is always surfaced as a warning.
+
+`/warm` and `/unwarm` — turn warming on or off for the current session without editing the config; the override is not persisted, so a new session starts from `cacheWarming.enabled` again. `/warm` applies only to a claude-bridge model and answers with when the next probe is due — the live window's scheduled time when one is armed, otherwise `refreshMinutes` after the next turn. `/unwarm` stops that session's windows and hands warming back to pi.
+
+Warming spends real tokens: each refresh is a cache read of the whole prompt plus one short answer. It stops itself for the window when a probe reads nothing back (the prefix diverged, so refreshes are paying write prices instead of read prices), and a refresh is skipped while a real turn is streaming — but not while a tool is running, since a parked query is a safe moment to probe. That, plus arming on `tool_execution_start`, is what keeps the cache warm through a single tool call that runs longer than the refresh cadence. Windows are keyed per model, so switching models leaves the previous model's cache warm for the switch back.
+
+Every real turn also writes a `claude-bridge:warm-snapshot` entry into the session (only when the request shape changes, and even while warming is off) with the Claude Code session id, cwd, model ids, effort, thinking config, system prompt and MCP tool schemas a probe must reproduce. That is not needed for the bridge's own warming, which keeps the shape in memory; it is the handover for a process that owns a different pi session, such as the parent of a pi-subagent child.
+
+`diag/probe-warm-replay.mjs` checks the whole path against a live session — two short turns, an idle wait past `refreshMinutes`, then one more real turn — and exits non-zero if the probe did not read the real prefix, or if that next turn did not read back what the probe refreshed.
+
 ### Model overrides
 
 pi's `modelOverrides` in `~/.pi/agent/models.json` do not work correctly with pi-claude-bridge; they only apply to pi-side settings like compaction threshold. Overriding `contextWindow` or other fields requires editing `src/models.ts` directly. To pin a model to 200K, use `provider.forceTwoHundredK` instead.

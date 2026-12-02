@@ -42,6 +42,28 @@ export interface Config {
 		// error. Loaded config holds "claude_code" when on and omits the key when off.
 		systemPromptPreset?: "claude_code" | false | null;
 	};
+	/** Prompt-cache warming past pi's 30-minute native window (see warm-scheduler.ts). */
+	cacheWarming?: {
+		/** Master switch. Default false. */
+		enabled?: boolean;
+		/** Keep refreshing for this long after the last real turn. Default 360. */
+		windowMinutes?: number;
+		/** Refresh cadence, in minutes. Must stay under the 60-minute 1h cache TTL.
+		 *  Default 54 (90% of the TTL, matching pi's own margin). */
+		refreshMinutes?: number;
+		/** Skip warming below this prompt size (tokens). Default 50000. */
+		minPromptTokens?: number;
+		/** Estimated chance a real turn returns within the TTL; drives the
+		 *  expected-savings gate. Default 0.3. */
+		continuationProbability?: number;
+		/** Minimum expected dollar savings per refresh. Default 0.05. */
+		minExpectedSavings?: number;
+		/** Hard cap on refreshes per window, a quota guard. Default 8. */
+		maxReplays?: number;
+		/** Notify on each successful refresh (a toast with the window's run count)
+		 *  and record a `claude-bridge:cache-warm` session entry. Default true. */
+		notify?: boolean;
+	};
 }
 
 function tryParseJson(path: string): Partial<Config> {
@@ -72,5 +94,5 @@ export function loadConfig(): Config {
 	const provider = { ...global.provider };
 	if (preset === undefined || preset === "claude_code") provider.systemPromptPreset = "claude_code";
 	else delete provider.systemPromptPreset;
-	return { askClaude: global.askClaude, provider, webSearch: global.webSearch };
+	return { askClaude: global.askClaude, provider, webSearch: global.webSearch, cacheWarming: global.cacheWarming };
 }

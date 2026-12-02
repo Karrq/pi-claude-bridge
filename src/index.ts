@@ -1,6 +1,6 @@
 import { createAssistantMessageEventStream, ToolCallArgumentsStream, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Context, type ImageContent, type Model, type SimpleStreamOptions, type TextContent, type Tool, type UserMessage } from "@earendil-works/pi-ai";
 import { getModels, registerApiProvider } from "@earendil-works/pi-ai/compat";
-import { isToolCallEventType, VERSION as PI_VERSION, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { isToolCallEventType, VERSION as PI_VERSION, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { query, type EffortLevel, type SDKMessage, type SettingSource, type ThinkingConfig } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam } from "@anthropic-ai/sdk/resources";
 import { createSession, deleteSession, getSessionPath } from "cc-session-io";
@@ -22,6 +22,21 @@ import { newAssistantOutput, QueryContext, type AssistantStep } from "./query-st
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
 import { claudeCodeSettings, globalConfigPath, loadConfig, type Config } from "./config.js";
 import { registerWebSearchTool } from "./web-search.js";
+import {
+	armForTurn as armWarming,
+	cancelAll as cancelAllWarming,
+	cancelKey as cancelWarmingKey,
+	cancelSession as cancelWarmingSession,
+	configureWarmScheduler,
+	warmKey,
+	warmPriceMap,
+	warmStateFor,
+	warmStates,
+	WARM_DEFAULTS,
+	type WarmSnapshot,
+	type WarmState,
+} from "./warm-scheduler.js";
+import { buildReplayMcpServers, runWarmReplay } from "./warm-replay.js";
 import { collectCarriedAttachments } from "./attachments.js";
 import { createToolServer } from "./mcp-server.js";
 import { nonSystemMessages, toBridgeContext } from "./transcript.js";
@@ -50,8 +65,13 @@ function diagDump(label: string, data: Record<string, unknown>) {
 // see the "--- Provider ---" block in activate() below.
 const ACTIVE_STREAM_SIMPLE_KEY = Symbol.for("claude-bridge:activeStreamSimple");
 
-// MODELS is buildModels(getModels("anthropic")) — projection kept in models.js.
-const MODELS = buildModels(getModels("anthropic"));
+// MODELS is buildModels(ANTHROPIC_MODELS) — projection kept in models.js.
+const ANTHROPIC_MODELS = getModels("anthropic");
+const MODELS = buildModels(ANTHROPIC_MODELS);
+// Real catalog prices, read before buildModels zeroes the registered copy. The
+// cache-warming cost estimate needs the un-zeroed numbers, and only the catalog
+// has them (see warm-scheduler.ts).
+const WARM_PRICES = warmPriceMap(ANTHROPIC_MODELS);
 let providerSettings: NonNullable<Config["provider"]> = {};
 let longContextSettings: LongContextSettings = { plan: "pro", longContextExtraUsage: false };
 
@@ -756,6 +776,14 @@ export const __test = {
 	getSharedSession(piSessionId: string) {
 		return sessionStateFor(piSessionId);
 	},
+	setOwnPiSessionId(piSessionId: string | null) {
+		ownPiSessionId = piSessionId;
+	},
+	setExtensionApi(api: ExtensionAPI | null) {
+		extensionApi = api;
+	},
+	recordWarmSnapshot,
+	getWarmSnapshot,
 	setPiUI(ui: ExtensionUIContext | null) {
 		piUI = ui;
 	},
@@ -827,6 +855,96 @@ function mapToolArgs(
 		} else if (single(result.edits)) result.edits = [result.edits];
 	}
 	return result;
+}
+
+// --- Prompt-cache warming: the snapshot of a real turn's request ---
+//
+// A warm probe (src/warm-replay.ts) refreshes the shared prefix only if it
+// reproduces the exact request the last real turn sent. Everything that request
+// was built from is captured here, keyed by (pi session, model) so a model
+// switch leaves the previous model's window warm and a switch back costs
+// nothing. Written on every real turn; read by the warming hooks in activate().
+const warmSnapshots = new Map<string, WarmSnapshot>();
+
+// The request shape of a real turn, persisted into the pi session that sent it so
+// another process can see what a warm probe would have to reproduce. A pi-subagent
+// child is its own pi process, and the parent that spawned it has no way to know the
+// child's CC session, system prompt, tool schemas or effort; this entry is that
+// handover. Written whenever the shape changes (not per turn), and independent of
+// cacheWarming so the data is there while warming is off.
+const WARM_SNAPSHOT_ENTRY_TYPE = "claude-bridge:warm-snapshot";
+
+// The pi session this extension instance was started for (session_start). Only
+// it gets warm-snapshot entries and warming: other sessions this process serves
+// (subagent AgentSessions) are throwaway and write into their own files.
+let ownPiSessionId: string | null = null;
+let extensionApi: ExtensionAPI | null = null;
+
+function isOwnPiSession(piSessionId: string | null | undefined): boolean {
+	return ownPiSessionId !== null && piSessionId === ownPiSessionId;
+}
+
+/** Key for the snapshot of one (pi session, model) pair. */
+export function warmSnapshotKey(piSessionId: string, modelId: string): string {
+	return `${piSessionId}\u0000${modelId}`;
+}
+
+/** Whether two snapshots describe the same cached prefix: the fields a probe must
+ *  reproduce. `at` is excluded because it changes every turn without changing the
+ *  request, and `piSessionId` is already the map key. */
+function sameWarmShape(next: Omit<WarmSnapshot, "at">, previous: WarmSnapshot): boolean {
+	return next.ccSessionId === previous.ccSessionId
+		&& next.cwd === previous.cwd
+		&& next.model === previous.model
+		&& next.cliModel === previous.cliModel
+		&& next.effort === previous.effort
+		&& JSON.stringify(next.thinking) === JSON.stringify(previous.thinking)
+		&& next.systemPrompt === previous.systemPrompt
+		&& next.systemPromptPreset === previous.systemPromptPreset
+		&& JSON.stringify(next.mcpTools) === JSON.stringify(previous.mcpTools);
+}
+
+/** Record (or replace) the parameters of the request a real turn just sent. */
+function recordWarmSnapshot(input: Omit<WarmSnapshot, "at">): void {
+	const key = warmSnapshotKey(input.piSessionId, input.model);
+	const previous = warmSnapshots.get(key);
+	const snapshot: WarmSnapshot = { ...input, at: Date.now() };
+	warmSnapshots.set(key, snapshot);
+	debug(`warm-snapshot: recorded ${input.piSessionId.slice(0, 8)}/${input.model} session=${input.ccSessionId.slice(0, 8)} tools=${input.mcpTools.length} effort=${input.effort ?? "default"} prompt=${input.systemPrompt?.length ?? 0} chars`);
+	// Only this instance's own pi session: a subagent AgentSession sharing the process
+	// writes into its parent's transcript otherwise. Only when the shape changes, so a
+	// long run does not grow the session with one entry per turn.
+	if (isOwnPiSession(input.piSessionId) && (!previous || !sameWarmShape(input, previous))) {
+		try { extensionApi?.appendEntry(WARM_SNAPSHOT_ENTRY_TYPE, snapshot); }
+		catch (error) { debug("warm-snapshot: appendEntry failed:", error); }
+	}
+}
+
+/** The snapshot this extension has for a (pi session, model) pair, or undefined
+ *  when that pair has not run a real turn in this process. */
+export function getWarmSnapshot(piSessionId: string | null | undefined, modelId: string): WarmSnapshot | undefined {
+	if (!piSessionId) return undefined;
+	return warmSnapshots.get(warmSnapshotKey(piSessionId, modelId));
+}
+
+/** Prompt size of the last real turn on a session's branch — what a refresh
+ *  pays a cache read for, and what the warming cost gate is measured against.
+ *  The same derivation pi's native warmer uses (usage.input + cacheRead +
+ *  cacheWrite of the newest assistant message). */
+function lastPromptTokens(ctx: ExtensionContext): number {
+	try {
+		const branch = ctx.sessionManager?.getBranch() ?? [];
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i] as { type?: string; message?: { role?: string; usage?: { input?: number; cacheRead?: number; cacheWrite?: number } } };
+			if (entry.type !== "message" || entry.message?.role !== "assistant") continue;
+			const usage = entry.message.usage;
+			if (!usage) continue;
+			return (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
+		}
+	} catch (error) {
+		debug("warm: lastPromptTokens failed:", error);
+	}
+	return 0;
 }
 
 // --- Query state ---
@@ -1808,6 +1926,94 @@ function dropParkedQuery(c: QueryContext): void {
  *  own history into a Claude Code session deleted when the query ends. Its system
  *  prompt is sent verbatim: the caller wrote a complete prompt for a narrow job, and
  *  Claude Code's coding-agent preset would talk it into being a coding agent. */
+type ProviderQueryOptions = NonNullable<Parameters<typeof query>[0]["options"]>;
+
+/** MCP servers as the SDK's options take them (a name → tool-server map). */
+export type ProviderMcpServers = NonNullable<ProviderQueryOptions["mcpServers"]>;
+
+/**
+ * Claude Code CLI extra args for the provider path. `replay-user-messages` makes
+ * CC acknowledge a steer it drained at a tool boundary, which is what lets the
+ * query keep its stdin open across later turns (#172); `thinking-display` makes a
+ * thinking model stream its thinking.
+ */
+export function buildProviderExtraArgs(effort: EffortLevel | undefined): Record<string, string | null> {
+	const extraArgs: Record<string, string | null> = { "replay-user-messages": null };
+	// Opus 4.7 defaults thinking.display to "omitted" (empty thinking text in stream).
+	// Force summarized so thinking_delta events arrive. See anthropics/claude-agent-sdk-python#830.
+	if (effort) extraArgs["thinking-display"] = "summarized";
+	return extraArgs;
+}
+
+/**
+ * The request-defining query options of a provider-path Claude Code subprocess,
+ * shared by the provider path and the cache-warming probe (src/warm-replay.ts).
+ *
+ * Every field that shapes the API request is here on purpose: a probe that
+ * differs from the request the real turn sent rewrites the prompt cache instead
+ * of reading it, so both callers must build their options the same way. Session
+ * placement (fork, --session-id), debug output and process spawning are the
+ * caller's. `tools: []` and `permissionMode: "bypassPermissions"` are the
+ * provider path's fixed choices — pi executes tools, Claude Code must not — and
+ * the tool schemas the cached prefix contains come from `mcpServers`.
+ */
+export function buildProviderQueryOptions(p: {
+	cwd: string;
+	env: NodeJS.ProcessEnv;
+	cliModel: string;
+	/** pi's prompt: the preset's append when `systemPromptPreset` is set, else the whole prompt. */
+	systemPrompt?: string;
+	systemPromptPreset?: "claude_code";
+	mcpServers?: ProviderMcpServers;
+	effort?: EffortLevel;
+	thinking?: ThinkingConfig;
+	resumeSessionId?: string;
+}): ProviderQueryOptions {
+	// MCP auto-loading suppression: CC reads MCP servers from ~/.claude.json (top-level
+	// + per-project) and .mcp.json. Since pi executes tools (not CC), those are pure
+	// token overhead. --strict-mcp-config tells the binary to use ONLY mcpServers passed
+	// programmatically and ignore filesystem MCP entries.
+	const executable = providerSettings.pathToClaudeCodeExecutable || bundledClaudeExecutable();
+	return {
+		cwd: p.cwd,
+		env: p.env,
+		tools: [],
+		permissionMode: "bypassPermissions",
+		includePartialMessages: true,
+		// User settings only. A repo's .claude/settings.json and settings.local.json can
+		// carry hooks, apiKeyHelper, env and plugins, and Claude Code trusts the workspace
+		// when it isn't interactive, so they would run with no prompt. ~/.claude/settings.json
+		// still loads: Bedrock/Vertex users keep env and apiKeyHelper there.
+		settingSources: ["user"] as SettingSource[],
+		// includeGitInstructions:false drops the gitStatus block from the preset.
+		// That block is the trailing suffix of the cached system block, and a
+		// git-state transition (new file, staging, commit) rewrites it — busting
+		// the prompt cache for the whole conversation from there on (see
+		// diag/probe-git-cache.mjs). The bridge re-invokes CC per turn, so this
+		// hit on every transition. Cost here is nil: the setting also strips
+		// CC's git-workflow guidance from its Bash tool prompt, but the provider
+		// path runs CC with `tools: []`, so those definitions never ship.
+		settings: {
+			...claudeCodeSettings(providerSettings),
+			claudeMdExcludes: CLAUDE_MD_EXCLUDES,
+			includeGitInstructions: false,
+			// A user's output style is persona text written for standalone Claude Code; pi owns the persona here.
+			outputStyle: "default",
+		},
+		systemPrompt: p.systemPromptPreset
+			? { type: "preset", preset: p.systemPromptPreset, append: p.systemPrompt ?? undefined }
+			: p.systemPrompt ?? undefined,
+		model: p.cliModel,
+		strictMcpConfig: providerSettings.strictMcpConfig !== false,
+		extraArgs: buildProviderExtraArgs(p.effort),
+		...(p.effort ? { effort: p.effort } : {}),
+		...(p.thinking ? { thinking: p.thinking } : {}),
+		...(p.mcpServers ? { mcpServers: p.mcpServers } : {}),
+		...(p.resumeSessionId ? { resume: p.resumeSessionId } : {}),
+		...(executable ? { pathToClaudeCodeExecutable: executable } : {}),
+	};
+}
+
 function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: SimpleStreamOptions, side = false): AssistantMessageEventStream {
 	// pi hands providers a transcript (prompt/tools folded into system messages) — fold it
 	// back out to the prompt/tools fields every syncSharedSession call below assumes (issue #106).
@@ -1999,7 +2205,6 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		}
 
 		const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
-		const executable = claudeExecutable || bundledClaudeExecutable();
 		// After a user or tool-result record, opening on stdin makes CC insert a
 		// synthetic "No response requested." assistant reply. Write the prompt into
 		// the transcript instead and let the bundled CC resume it (#274). An
@@ -2053,19 +2258,13 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		queryCtx.promptStream = promptStream;
 		const mcpServers = buildMcpServers(mcpTools, queryCtx);
 
-		// MCP auto-loading suppression: CC reads MCP servers from ~/.claude.json (top-level
-		// + per-project) and .mcp.json. Since pi executes tools (not CC), those are pure
-		// token overhead. --strict-mcp-config tells the binary to use ONLY mcpServers passed
-		// programmatically and ignore filesystem MCP entries.
 		const strictMcpConfigEnabled = providerSettings.strictMcpConfig !== false;
 
 		const effort = effortForReasoning(model, options?.reasoning);
 		const thinking = thinkingForReasoning(model, options?.reasoning);
-
-		const extraArgs: Record<string, string | null> = { "replay-user-messages": null };
-		// Opus 4.7 defaults thinking.display to "omitted" (empty thinking text in stream).
-		// Force summarized so thinking_delta events arrive. See anthropics/claude-agent-sdk-python#830.
-		if (effort) extraArgs["thinking-display"] = "summarized";
+		// A side request's prompt replaces Claude Code's preset: the caller wrote a
+		// complete prompt for one narrow job.
+		const systemPromptPreset = !side && providerSettings.systemPromptPreset ? providerSettings.systemPromptPreset : undefined;
 
 		// Suppress claude.ai cloud MCP servers (Figma/Canva/etc. auto-discovered via OAuth
 		// when the user is logged into Anthropic). These are a separate code path from
@@ -2091,50 +2290,44 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		}, inlinePromptUuid ? { ...baseEnv, CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "0" } : baseEnv);
 		const cliDebug = makeCliDebugOptions(side ? "side-request" : "provider");
 		const childProcess = new QueryProcess(cliDebug.stderr);
-		const queryOptions: NonNullable<Parameters<typeof query>[0]["options"]> = {
-			cwd,
-			env: childEnv,
-			tools: [],
-			permissionMode: "bypassPermissions",
-			includePartialMessages: true,
-			// User settings only. A repo's .claude/settings.json and settings.local.json can
-			// carry hooks, apiKeyHelper, env and plugins, and Claude Code trusts the workspace
-			// when it isn't interactive, so they would run with no prompt. ~/.claude/settings.json
-			// still loads: Bedrock/Vertex users keep env and apiKeyHelper there.
-			settingSources: ["user"] as SettingSource[],
-			// includeGitInstructions:false drops the gitStatus block from the preset.
-			// That block is the trailing suffix of the cached system block, and a
-			// git-state transition (new file, staging, commit) rewrites it — busting
-			// the prompt cache for the whole conversation from there on (see
-			// diag/probe-git-cache.mjs). The bridge re-invokes CC per turn, so this
-			// hit on every transition. Cost here is nil: the setting also strips
-			// CC's git-workflow guidance from its Bash tool prompt, but the provider
-			// path runs CC with `tools: []`, so those definitions never ship.
-			settings: {
-				...claudeCodeSettings(providerSettings),
-				claudeMdExcludes: CLAUDE_MD_EXCLUDES,
-				includeGitInstructions: false,
-				// A user's output style is persona text written for standalone Claude Code; pi owns the persona here.
-				outputStyle: "default",
-			},
-			systemPrompt: providerSettings.systemPromptPreset && !side
-				? { type: "preset", preset: providerSettings.systemPromptPreset, append: systemPromptText ?? undefined }
-				: systemPromptText ?? undefined,
-			model: cliModel,
-			strictMcpConfig: strictMcpConfigEnabled,
-			extraArgs,
-			...(effort ? { effort } : {}),
-			...(thinking ? { thinking } : {}),
-			...(mcpServers ? { mcpServers } : {}),
-			...(resumeSessionId ? { resume: resumeSessionId } : {}),
+		const queryOptions: ProviderQueryOptions = {
+			...buildProviderQueryOptions({
+				cwd,
+				env: childEnv,
+				cliModel,
+				systemPrompt: systemPromptText,
+				systemPromptPreset,
+				mcpServers,
+				effort,
+				thinking,
+				resumeSessionId: resumeSessionId ?? undefined,
+			}),
 			...(syncResult.forkAt ? { forkSession: true, resumeSessionAt: syncResult.forkAt } : {}),
 			// --session-id names a fresh launch or a fork's target; a prewritten
 			// import resumes its own id, and CC rejects --session-id beside it.
 			...(syncResult.created && (!resumeSessionId || syncResult.forkAt) ? { sessionId: syncResult.targetSessionId } : {}),
-			...(executable ? { pathToClaudeCodeExecutable: executable } : {}),
 			...cliDebug,
 			spawnClaudeCodeProcess: childProcess.spawn,
 		};
+
+		// The prefix a cache-warming probe has to reproduce exactly: the session this
+		// turn leaves behind (targetSessionId, which the committed state points at)
+		// and everything the request was built from. Real conversation turns only —
+		// a side request serves its own throwaway session.
+		if (!side && piSessionId) {
+			recordWarmSnapshot({
+				piSessionId,
+				ccSessionId: syncResult.targetSessionId,
+				cwd,
+				model: model.id,
+				cliModel,
+				effort,
+				thinking,
+				systemPrompt: systemPromptText,
+				systemPromptPreset,
+				mcpTools,
+			});
+		}
 
 		debug(side ? "provider: fresh side request" : "provider: fresh query",
 			`model=${cliModel} msgs=${context.messages.length} tools=${mcpTools.length}`,
@@ -2322,6 +2515,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 // --- Extension registration ---
 
 export default function (pi: ExtensionAPI) {
+	extensionApi = pi;
 	const config = loadConfig();
 	debug(`bridge: version=${BRIDGE_VERSION} sdk=${packageVersion("@anthropic-ai/claude-agent-sdk")} pi=${PI_VERSION}`);
 	debug("loadConfig:", JSON.stringify(config));
@@ -2359,6 +2553,7 @@ export default function (pi: ExtensionAPI) {
 	};
 	pi.on("session_start", (event, ctx) => {
 		if (ctx.ui && ctx.hasUI !== false) piUI = ctx.ui;
+		ownPiSessionId = ctx.sessionManager.getSessionId();
 		rememberSessionCwd(ctx.sessionManager.getSessionId(), ctx.cwd);
 		if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
 			clearSession(`session_start:${event.reason}`);
@@ -2423,6 +2618,228 @@ export default function (pi: ExtensionAPI) {
 			event.input.timeout = 120;
 		}
 	});
+
+	// --- Prompt-cache warming ---
+	//
+	// Pi's native warmer gives up after 30 idle minutes (see warm-scheduler.ts),
+	// which is shorter than the 1-hour cache Claude Code writes. This extension
+	// takes the job over while `cacheWarming.enabled` is true and hands it back by
+	// returning undefined here — pi's own decision then runs untouched.
+	//
+	// /warm and /unwarm override that config for this session only; undefined means
+	// follow the config. Nothing persists, so a new session starts from the config
+	// again. Warming still only ever arms for a claude-bridge model.
+	let warmSessionOverride: boolean | undefined;
+	const warmingEnabled = (): boolean => warmSessionOverride ?? config.cacheWarming?.enabled === true;
+	pi.on("cache_warming_decision", () => {
+		if (warmingEnabled()) return { action: "stop" as const };
+		return undefined;
+	});
+
+	// One in-flight probe per (pi session, model) key, so a cancel can stop a
+	// probe that is already running rather than only its next timer.
+	const warmReplayControllers = new Map<string, AbortController>();
+	// `ctx` is typed optional because these helpers sit behind event handlers that a
+	// host or a test stub may invoke with only the event: a throw here would surface
+	// as an extension error, and there is nothing to cancel or arm without a session.
+	const warmSessionIdOf = (ctx: ExtensionContext | undefined): string | null => ctx?.sessionManager?.getSessionId() ?? null;
+
+	configureWarmScheduler({
+		replay: async (state: WarmState) => {
+			const controller = new AbortController();
+			warmReplayControllers.set(state.key, controller);
+			try {
+				return await runWarmReplay({
+					snapshot: state.snapshot,
+					// Rebuilt from the real turn's own tool list: the request's tools block
+					// is part of the cached prefix, so a probe with different schemas reads
+					// nothing.
+					mcpServers: buildReplayMcpServers(state.snapshot.mcpTools),
+					queryFn: queryImpl,
+					signal: controller.signal,
+				});
+			} finally {
+				warmReplayControllers.delete(state.key);
+			}
+		},
+		// A real turn is running: a probe would race its Claude Code process for the
+		// same session file, and the scheduler re-arms instead of firing. A parked
+		// query (pendingToolCalls non-empty) is not running — Claude Code is waiting
+		// for pi to deliver a tool result, so the prefix is frozen and a probe is safe.
+		isQueryActive: () => [...activeQueryContexts].some((c) => c.activeQuery !== null && c.pendingToolCalls.size === 0),
+		config: () => ({ ...config.cacheWarming, enabled: warmingEnabled() }),
+		price: (modelId) => WARM_PRICES.get(modelId),
+		// The snapshot names the session the turn left behind. Once the mirror points
+		// elsewhere (a rebuild or fork moved it) or is known to diverge from pi's
+		// history (dirtyTail), the prefix it names is not the one the next real turn
+		// will read.
+		isStale: (snapshot) => {
+			const state = sessionStateFor(snapshot.piSessionId);
+			return !state || state.dirtyTail || state.ccSessionId !== snapshot.ccSessionId;
+		},
+		log: (message) => debug(message),
+		// Success is surfaced because warming otherwise runs entirely behind the
+		// scenes: a probe is not part of pi's transcript, so without this the only
+		// evidence is the debug log. The run count is what tells a long absence
+		// (many refreshes) from a quick return (one).
+		onRefreshed: (state, usage, economics) => {
+			if (config.cacheWarming?.notify === false) return;
+			const keptWarm = economics.warmCost * state.replays;
+			piUI?.notify(
+				`claude-bridge: cache warmed (${usage.cacheRead.toLocaleString("en-US")} tokens read, x${state.replays} this window) — warming ${formatUsd(economics.warmCost)}/refresh (${formatUsd(keptWarm)} so far), cold ${formatUsd(economics.missCost)}`,
+				"info",
+			);
+			pi.appendEntry("claude-bridge:cache-warm", {
+				piSessionId: state.piSessionId,
+				model: state.model,
+				promptTokens: state.promptTokens,
+				cacheRead: usage.cacheRead,
+				cacheWrite: usage.cacheWrite,
+				cacheWrite1h: usage.cacheWrite1h,
+				replays: state.replays,
+				warmCost: economics.warmCost,
+				missCost: economics.missCost,
+				expectedSavings: economics.expectedSavings,
+				at: Date.now(),
+			});
+		},
+		// Only the stops that mean warming is not working are worth surfacing.
+		// Everything else (window elapsed, maxReplays, disabled, a prompt too small
+		// to be worth keeping) is routine.
+		onStopped: (state, reason) => {
+			if (!reason.startsWith("prefix diverged") && !reason.startsWith("replay failed")) return;
+			piUI?.notify(`claude-bridge: cache warming stopped for ${state.model} — ${reason}`, "warning");
+		},
+	});
+
+	/** Arm (or re-arm) warming for a model an event belongs to, if that pair has
+	 *  a snapshot and the last turn's prompt is worth keeping. */
+	const armWarmingFor = (ctx: ExtensionContext | undefined, selected?: ExtensionContext["model"]): void => {
+		if (!ctx) return;
+		if (!warmingEnabled()) return;
+		const model = selected ?? ctx.model;
+		if (!model || model.baseUrl !== "claude-bridge") return;
+		const piSessionId = warmSessionIdOf(ctx);
+		if (!piSessionId) return;
+		// The instance's own pi session only. A subagent's conversation is throwaway,
+		// so warming it would spend quota on a prefix nobody returns to.
+		if (!isOwnPiSession(piSessionId)) return;
+		const snapshot = getWarmSnapshot(piSessionId, model.id);
+		if (!snapshot) return;
+		armWarming({ piSessionId, model: model.id, snapshot, promptTokens: lastPromptTokens(ctx) });
+	};
+
+	/** Stop the window for the model an event belongs to (a real turn is about to
+	 *  race it). Other models' windows for the same session stay armed, so a model
+	 *  switch away and back is still warm. */
+	const stopWarmingFor = (ctx: ExtensionContext | undefined, reason: string): void => {
+		if (!ctx) return;
+		const piSessionId = warmSessionIdOf(ctx);
+		if (!piSessionId) return;
+		const modelId = ctx.model?.id;
+		if (!modelId) {
+			stopWarmingSession(piSessionId, reason);
+			return;
+		}
+		const key = warmKey(piSessionId, modelId);
+		warmReplayControllers.get(key)?.abort();
+		cancelWarmingKey(key, reason);
+	};
+
+	/** Stop every model's window for one pi session (its history was rewritten, or
+	 *  the session is coming or going). */
+	const stopWarmingSession = (piSessionId: string, reason: string): void => {
+		for (const state of warmStates()) {
+			if (state.piSessionId === piSessionId) warmReplayControllers.get(state.key)?.abort();
+		}
+		cancelWarmingSession(piSessionId, reason);
+	};
+
+	/** Stop everything this instance owns, in-flight probes included. */
+	const stopAllWarming = (reason: string): void => {
+		for (const controller of warmReplayControllers.values()) controller.abort();
+		warmReplayControllers.clear();
+		cancelAllWarming(reason);
+		warmSnapshots.clear();
+	};
+
+	/** Dollars to four places: probing a 100k-token prompt costs cents, not dollars. */
+	const formatUsd = (value: number): string => `$${value.toFixed(4)}`;
+	const warmRefreshMinutes = (): number => config.cacheWarming?.refreshMinutes ?? WARM_DEFAULTS.refreshMinutes;
+
+	/** When the next probe is, or what has to happen first. Reads the live window
+	 *  so the answer reflects work already scheduled rather than a bare config value. */
+	const describeNextWarm = (piSessionId: string | null, modelId: string | undefined): string => {
+		const state = piSessionId && modelId ? warmStateFor(piSessionId, modelId) : undefined;
+		if (state?.nextFireAt) {
+			const minutes = Math.max(0, Math.round((state.nextFireAt - Date.now()) / 60_000));
+			return `next probe in ~${minutes} min (${new Date(state.nextFireAt).toLocaleTimeString()})`;
+		}
+		return `first probe ~${warmRefreshMinutes()} min after the next turn`;
+	};
+
+	// Session-scoped toggles. /warm is the config's `cacheWarming.enabled` for this
+	// session only; /unwarm stops it and leaves pi's native warmer to decide.
+	// Optional calls: hosts that load pi extensions (oh-my-pi) may not implement every API.
+	pi.registerCommand?.("warm", {
+		description: "Warm the Claude Code prompt cache for this session (claude-bridge models only)",
+		handler: async (_args, ctx) => {
+			if (ctx.model?.baseUrl !== "claude-bridge") {
+				ctx.ui?.notify?.("claude-bridge: /warm applies only to claude-bridge models", "warning");
+				return;
+			}
+			const wasEnabled = warmingEnabled();
+			warmSessionOverride = true;
+			armWarmingFor(ctx);
+			ctx.ui?.notify?.(
+				`claude-bridge: cache warming ${wasEnabled ? "still enabled" : "enabled for this session"} — ${describeNextWarm(warmSessionIdOf(ctx), ctx.model.id)}`,
+				"info",
+			);
+		},
+	});
+
+	pi.registerCommand?.("unwarm", {
+		description: "Stop warming the Claude Code prompt cache for this session",
+		handler: async (_args, ctx) => {
+			warmSessionOverride = false;
+			const piSessionId = warmSessionIdOf(ctx);
+			if (piSessionId) stopWarmingSession(piSessionId, "disabled by /unwarm");
+			ctx.ui?.notify?.("claude-bridge: cache warming disabled for this session", "info");
+		},
+	});
+
+	// A real turn is starting; a probe already in flight would race it. turn_start
+	// fires per turn, so the window is down while the model streams; it is re-armed
+	// by the handlers below.
+	pi.on("before_agent_start", (_event, ctx) => stopWarmingFor(ctx, "agent run starting"));
+	pi.on("agent_start", (_event, ctx) => stopWarmingFor(ctx, "agent run starting"));
+	pi.on("turn_start", (_event, ctx) => stopWarmingFor(ctx, "turn starting"));
+	// turn_end fires only after the turn's tools have run (agent-loop.js emits it
+	// with their results), so a tool that runs for an hour would leave the window
+	// down for that whole hour. tool_execution_start closes that gap: it fires once
+	// the tool request has been issued, while the query is parked, and the
+	// scheduler's isQueryActive treats a parked query as free to probe.
+	pi.on("tool_execution_start", (_event, ctx) => armWarmingFor(ctx));
+	// A real turn just finished: this is the request worth keeping warm.
+	pi.on("turn_end", (_event, ctx) => armWarmingFor(ctx));
+	pi.on("agent_settled", (_event, ctx) => armWarmingFor(ctx));
+	// Deliberately no cancel: warming the newly selected model arms its own key,
+	// and the model just switched away from stays warm for the switch back.
+	pi.on("model_select", (event, ctx) => armWarmingFor(ctx, event.model));
+	pi.on("session_tree", (_event, ctx) => {
+		const piSessionId = warmSessionIdOf(ctx);
+		if (piSessionId) stopWarmingSession(piSessionId, "session tree changed");
+	});
+	pi.on("session_before_compact", (_event, ctx) => {
+		const piSessionId = warmSessionIdOf(ctx);
+		if (piSessionId) stopWarmingSession(piSessionId, "compaction");
+	});
+	// A session transition (/new, resume, a fresh process) retires every window in
+	// this module instance: the previous conversation's timers have nobody to warm
+	// anymore, and the process's session mirrors were just reset. session_shutdown
+	// is the same teardown for the whole instance.
+	pi.on("session_start", () => stopAllWarming("session_start"));
+	pi.on("session_shutdown", () => stopAllWarming("session_shutdown"));
 
 	// --- Provider ---
 	//
