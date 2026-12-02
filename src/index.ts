@@ -382,20 +382,29 @@ function isolatedStreamFn(model: Model<any>, context: Context, options?: SimpleS
 }
 
 /** Entry point for extensions that call pi-ai's complete()/stream() directly with a
- *  bridge model (session_query, pi-session-summary). Such a call is not part of pi's
- *  conversation even when it carries that conversation's sessionId, so it never touches
- *  the conversation's Claude Code session: a one-shot text prompt runs on the isolated
- *  path, anything else fails on the stream. */
+ *  bridge model (session_query, pi-session-summary, an extension's own `agentLoop`).
+ *  Such a call is not part of pi's conversation even when it carries that
+ *  conversation's sessionId, so it never touches the conversation's Claude Code
+ *  session: a one-shot text prompt runs on the isolated path, anything else (tools,
+ *  its own history) is a side request on the provider path.
+ *
+ *  Failures are reported on the stream, never thrown: `agentLoop` awaits the stream
+ *  inside a promise it never catches, so a throw would take pi's process down. */
 function streamDirectCall(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
-	const bridgeContext = toBridgeContext(context);
-	const [message, ...rest] = bridgeContext.messages;
-	const oneShot = !bridgeContext.tools?.length && rest.length === 0 && message?.role === "user"
-		&& (typeof message.content === "string" || message.content.every((block) => block.type === "text"));
-	if (oneShot) return isolatedStreamFn(model, bridgeContext, options);
-	const stream = createAssistantMessageEventStream();
-	const error = newAssistantOutput(model, "", "error", "claude-bridge: direct pi-ai calls support only a single text user message with no tools");
-	queueMicrotask(() => endStream(stream, { type: "error", reason: "error", error }));
-	return stream;
+	try {
+		const bridgeContext = toBridgeContext(context);
+		const [message, ...rest] = bridgeContext.messages;
+		const oneShot = !bridgeContext.tools?.length && rest.length === 0 && message?.role === "user"
+			&& (typeof message.content === "string" || message.content.every((block) => block.type === "text"));
+		if (oneShot) return isolatedStreamFn(model, bridgeContext, options);
+		return streamClaudeAgentSdk(model, context, options, true);
+	} catch (err) {
+		debug("side request: setup failed", err);
+		const stream = createAssistantMessageEventStream();
+		const error = newAssistantOutput(model, "", "error", errorMessage(err));
+		queueMicrotask(() => endStream(stream, { type: "error", reason: "error", error }));
+		return stream;
+	}
 }
 
 async function runIsolatedSummary(
@@ -1790,8 +1799,15 @@ function dropParkedQuery(c: QueryContext): void {
 }
 
 /** Provider entry point. Pi calls this for each new prompt and each tool result.
- *  Two cases: tool result delivery (active query) or fresh query. */
-function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
+ *  Two cases: tool result delivery (active query) or fresh query.
+ *
+ *  `side`: a direct pi-ai call that is not part of pi's conversation (streamDirectCall).
+ *  It runs unattributed whatever sessionId it carries, so it neither reads nor writes
+ *  that session's mirror, cannot discard its parked query, and imports the caller's
+ *  own history into a Claude Code session deleted when the query ends. Its system
+ *  prompt is sent verbatim: the caller wrote a complete prompt for a narrow job, and
+ *  Claude Code's coding-agent preset would talk it into being a coding agent. */
+function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: SimpleStreamOptions, side = false): AssistantMessageEventStream {
 	// pi hands providers a transcript (prompt/tools folded into system messages) — fold it
 	// back out to the prompt/tools fields every syncSharedSession call below assumes (issue #106).
 	const traceCallId = traceId("call");
@@ -1802,13 +1818,15 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// Pi's compaction, branch-summary and bug-report calls use cacheRetention:"none"
 	// in completeSummarization. Their prompts are one-off, so route them to an isolated
 	// persistSession:false CC process without session sync.
-	if (options?.cacheRetention === "none") {
+	if (!side && options?.cacheRetention === "none") {
 		debug(`provider: one-off summarizer call (cacheRetention none) routed to isolated summary, msgs=${context.messages.length}`);
 		traceEvent("route", { callId: traceCallId, route: "isolated-summary" });
 		return isolatedStreamFn(model, context, options, traceCallId);
 	}
 
-	if (options?.sessionId) noticeDroppedTurn(options.sessionId, context.messages);
+	// The pi session this call belongs to; null for a side request (see above).
+	const callSessionId = side ? null : options?.sessionId ?? null;
+	if (callSessionId) noticeDroppedTurn(callSessionId, context.messages);
 
 	const stream = createAssistantMessageEventStream();
 	// Report a failure before any query exists on the stream, as pi-ai's provider
@@ -1822,21 +1840,21 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 
 	// DEBUG: trace followUp message triggering
 	const lastMsgRole = context.messages[context.messages.length - 1]?.role;
-	debug(`provider: streamClaudeAgentSdk called, activeContexts=${activeQueryContexts.size}, lastMsgRole=${lastMsgRole}`);
+	debug(`provider: streamClaudeAgentSdk called, side=${side}, activeContexts=${activeQueryContexts.size}, lastMsgRole=${lastMsgRole}`);
 
 	// The result of a call Claude Code rejected while pi ran it ends the turn with
 	// that error. Taken on every call, so it never outlives this one, and checked
 	// before routing: the ending query can still look parked on the call. An aborted
 	// run fails the same way, since the rejection is what ended the query.
-	const rejected = rejectedToolCalls.get(options?.sessionId ?? null);
-	rejectedToolCalls.delete(options?.sessionId ?? null);
+	const rejected = rejectedToolCalls.get(callSessionId);
+	rejectedToolCalls.delete(callSessionId);
 	if (rejected && extractAllToolResults(context).some((r) => r.toolCallId === rejected.toolCallId)) {
 		return failBeforeQuery(new Error(rejected.error));
 	}
 
 	let activeQuery = activeQueryContexts.size > 0;
 	const allResults = activeQueryContexts.size > 0 ? extractAllToolResults(context) : [];
-	let resultCtx = allResults.length > 0 ? contextForToolResults(allResults, options?.sessionId ?? null) : undefined;
+	let resultCtx = allResults.length > 0 ? contextForToolResults(allResults, callSessionId) : undefined;
 
 	// pi rewrote its history while this query sat parked at a tool boundary, so the
 	// query answers about a conversation that no longer exists. Discard it and let
@@ -1923,8 +1941,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// A fresh request replaces a parked query of this same pi session. Its
 	// synchronous progress commit happens before sync takes a state identity.
 	try {
-		if (options?.sessionId) for (const parked of [...activeQueryContexts]) {
-			if (parked.piSessionId === options.sessionId) discardRewrittenQuery(parked);
+		if (callSessionId) for (const parked of [...activeQueryContexts]) {
+			if (parked.piSessionId === callSessionId) discardRewrittenQuery(parked);
 		}
 	} catch (error) { return failBeforeQuery(error); }
 
@@ -1950,7 +1968,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	}
 	const systemPromptText = context.systemPrompt;
 
-	queryCtx.piSessionId = options?.sessionId ?? null;
+	queryCtx.piSessionId = callSessionId;
 	queryCtx.resetTurnState(model);
 	claimCurrentPiStream(stream, "fresh-query", queryCtx, options);
 	activeQueryContexts.add(queryCtx);
@@ -1967,7 +1985,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		const cliModel = claudeCodeModelId(model, longContextSettings);
 		// Which pi session this query serves — the attribution key for history
 		// rewrites (session_compact / session_tree) and for SessionState above.
-		const piSessionId = options?.sessionId ?? null;
+		const piSessionId = callSessionId;
 		// Read before the consume below: with no query parked (an overflow retried
 		// after compaction), the session's mark is the only sign of the rewrite.
 		const historyRewritten = rewrittenUnderQuery || (piSessionId !== null && historyRewrittenBySession.has(piSessionId));
@@ -2066,11 +2084,11 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// CC_CHILD_ENV ages every interrupted turn out (MAX_AGE_MS=1, #145); lift it
 		// only for queries we explicitly want Claude Code to resume (#274).
 		const childEnv = traceQueryStart(traceQueryId, {
-			kind: "provider", callId: traceCallId, piSessionId, reentrant: isReentrant, resume: resumeSessionId ?? null,
+			kind: side ? "side-request" : "provider", callId: traceCallId, piSessionId, reentrant: isReentrant, resume: resumeSessionId ?? null,
 			model: cliModel, effort: effort ?? null, servedToolNames: Object.fromEntries(customToolNameToSdk), mcpTools: mcpTools.map((t) => t.name),
 			signal: traceSignalId(options?.signal), digests: { systemPrompt: systemPromptText }, systemPromptPreset: providerSettings.systemPromptPreset ?? null,
 		}, inlinePromptUuid ? { ...baseEnv, CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "0" } : baseEnv);
-		const cliDebug = makeCliDebugOptions("provider");
+		const cliDebug = makeCliDebugOptions(side ? "side-request" : "provider");
 		const childProcess = new QueryProcess(cliDebug.stderr);
 		const queryOptions: NonNullable<Parameters<typeof query>[0]["options"]> = {
 			cwd,
@@ -2098,7 +2116,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				// A user's output style is persona text written for standalone Claude Code; pi owns the persona here.
 				outputStyle: "default",
 			},
-			systemPrompt: providerSettings.systemPromptPreset
+			systemPrompt: providerSettings.systemPromptPreset && !side
 				? { type: "preset", preset: providerSettings.systemPromptPreset, append: systemPromptText ?? undefined }
 				: systemPromptText ?? undefined,
 			model: cliModel,
@@ -2117,7 +2135,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			spawnClaudeCodeProcess: childProcess.spawn,
 		};
 
-		debug("provider: fresh query",
+		debug(side ? "provider: fresh side request" : "provider: fresh query",
 			`model=${cliModel} msgs=${context.messages.length} tools=${mcpTools.length}`,
 			`resume=${resumeSessionId?.slice(0, 8) ?? "none"} effort=${effort ?? "default"}`,
 			`promptChars=${systemPromptText?.length ?? 0} strictMcp=${strictMcpConfigEnabled} ${sessionTag(queryCtx.piSessionId)}`,
@@ -2281,7 +2299,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				stopWriting();
 				try { await persistRecording(); }
 				finally {
-					if (syncResult.created && !recording.hasProgress) deleteSession(syncResult.targetSessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
+					// A side request's session is scoped to that request, however it ended.
+					if (side || (syncResult.created && !recording.hasProgress)) deleteSession(syncResult.targetSessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
 					releaseWriter();
 				}
 			});

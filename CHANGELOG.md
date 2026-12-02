@@ -2,6 +2,7 @@
 
 ## UNRELEASED
 
+- **Add: direct pi-ai calls with tools or history run as side requests** — An extension driving its own `agentLoop` on a bridge model (its own system prompt, tools and conversation) used to fail with "direct pi-ai calls support only a single text user message with no tools". It now runs on the provider path in a Claude Code session of its own, deleted when the query ends, with the caller's system prompt sent verbatim instead of Claude Code's preset. It never touches the conversation's session, even when it carries that conversation's `sessionId`. One-shot text calls still take the isolated path.
 - **Add: rate-limit failures carry the raw `resetsAt` epoch** — The rate-limit label on `errorMessage` (#58) only showed the reset as a dateless local time. It now also ends with a `[resetsAt=<unix seconds>]` marker for consumers that schedule a retry.
 
 ## 0.13.2 — 2026-11-30

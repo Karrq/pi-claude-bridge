@@ -6,7 +6,7 @@
 // Claude Code against a local API stub.
 import { it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -166,16 +166,31 @@ it("a call carrying the conversation's sessionId leaves that conversation's sess
 	__test.resetSharedSession("main");
 });
 
-it("a call with tools or history fails on the stream instead of reaching Claude Code", async () => {
-	const launched = launches.length;
+// An extension driving its own agentLoop sends its own tools and history. It runs as a
+// side request: the provider path, but in a throwaway Claude Code session.
+it("a call with tools or history runs as a side request in its own session", { timeout: 120_000 }, async () => {
+	const state = { ccSessionId: "cc-main" };
+	__test.setSharedSession("main", state);
 	const tool = { name: "read", description: "read", parameters: { type: "object", properties: {} } };
-	const withTools = await complete(model, { messages: [user("hi")], tools: [tool] });
-	const withHistory = await complete(model, { messages: [user("hi"), { role: "assistant", content: [{ type: "text", text: "yo" }], provider: model.provider, timestamp: 1 }, user("again")] });
+	const withTools = await complete(model, { systemPrompt: "Side prompt.", messages: [user("hi")], tools: [tool] }, { sessionId: "main" });
+	const toolsLaunch = launches.at(-1);
+	const withHistory = await complete(model, { systemPrompt: "Side prompt.", messages: [user("hi"), { role: "assistant", content: [{ type: "text", text: "yo" }], api: model.api, provider: model.provider, model: model.id, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 1 }, user("again")] }, { sessionId: "main" });
+	const historyLaunch = launches.at(-1);
 	for (const output of [withTools, withHistory]) {
-		assert.equal(output.stopReason, "error");
-		assert.match(output.errorMessage, /single text user message with no tools/);
+		assert.equal(output.stopReason, "stop", output.errorMessage);
+		assert.deepEqual(output.content.filter((b) => b.type === "text").map((b) => b.text), ["REGISTRY-OK"]);
 	}
-	assert.equal(launches.length, launched);
+	assert.equal(toolsLaunch.systemPrompt, "Side prompt.", "a side request's prompt is sent verbatim, without Claude Code's preset");
+	assert.ok(toolsLaunch.mcpServers, "the caller's tools are served");
+	assert.ok(historyLaunch.resume, "the caller's own history is imported");
+	assert.ok(bodies.at(-1).includes("yo"), "the caller's prior turns reach the model");
+	assert.equal(__test.getSharedSession("main"), state, "the conversation's mirror is untouched");
+	// Deleted once the child exits, which can trail the end of the stream.
+	const projects = join(configDir, "projects");
+	const sessionFiles = () => existsSync(projects) ? readdirSync(projects, { recursive: true }).filter((f) => String(f).endsWith(".jsonl")) : [];
+	for (let i = 0; i < 100 && sessionFiles().length; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+	assert.deepEqual(sessionFiles(), [], "a side request's session is deleted when it ends");
+	__test.resetSharedSession("main");
 });
 
 // pi reloads extensions on /new, resume and fork and fires session_start on the fresh
