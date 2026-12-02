@@ -1,5 +1,9 @@
 # Changelog
 
+## UNRELEASED
+
+- **Add: rate-limit failures carry the raw `resetsAt` epoch** — The rate-limit label on `errorMessage` (#58) only showed the reset as a dateless local time. It now also ends with a `[resetsAt=<unix seconds>]` marker for consumers that schedule a retry.
+
 ## 0.13.2 — 2026-11-30
 
 - **Fix: no multi-second delay before each query on Linux (#287)** — To work around an issue in the upstream Agent SDK, the bridge now finds Claude Code's bundled binary itself and memoizes it. Thanks @MiguezPablo.
