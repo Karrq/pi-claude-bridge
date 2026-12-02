@@ -12,6 +12,15 @@ import { join } from "path";
 export interface Config {
 	/** Removed: AskClaude is its own package. Read only to warn whoever still has it enabled. */
 	askClaude?: { enabled?: boolean };
+	webSearch?: {
+		enabled?: boolean;
+		name?: string;
+		label?: string;
+		description?: string;
+		// Model that executes the search. Defaults to "haiku" — its only job is
+		// calling the WebSearch tool once, so a small model is cheap and sufficient.
+		model?: string;
+	};
 	/** Low-level Claude Agent SDK plumbing. Most users won't need these. */
 	provider?: {
 		strictMcpConfig?: boolean;
@@ -63,5 +72,5 @@ export function loadConfig(): Config {
 	const provider = { ...global.provider };
 	if (preset === undefined || preset === "claude_code") provider.systemPromptPreset = "claude_code";
 	else delete provider.systemPromptPreset;
-	return { askClaude: global.askClaude, provider };
+	return { askClaude: global.askClaude, provider, webSearch: global.webSearch };
 }

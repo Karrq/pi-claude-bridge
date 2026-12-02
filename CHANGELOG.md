@@ -2,6 +2,7 @@
 
 ## UNRELEASED
 
+- **Add: `webSearch` tool** — Opt-in (`webSearch.enabled`) pi tool that runs a single-shot Claude Code subprocess restricted to Claude Code's own `WebSearch` tool, on `haiku` by default (`webSearch.model`). It runs in the calling pi session's cwd, reads `~/.claude/settings.json` for auth in Claude Code's safe mode, and stops as soon as the search result lands. An answer from memory instead of a search is returned as a tool error. `name`, `label` and `description` can be overridden. Brings back `pi-tui` and `typebox` as peer dependencies.
 - **Add: direct pi-ai calls with tools or history run as side requests** — An extension driving its own `agentLoop` on a bridge model (its own system prompt, tools and conversation) used to fail with "direct pi-ai calls support only a single text user message with no tools". It now runs on the provider path in a Claude Code session of its own, deleted when the query ends, with the caller's system prompt sent verbatim instead of Claude Code's preset. It never touches the conversation's session, even when it carries that conversation's `sessionId`. One-shot text calls still take the isolated path.
 - **Add: rate-limit failures carry the raw `resetsAt` epoch** — The rate-limit label on `errorMessage` (#58) only showed the reset as a dateless local time. It now also ends with a `[resetsAt=<unix seconds>]` marker for consumers that schedule a retry.
 

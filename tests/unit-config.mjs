@@ -46,7 +46,7 @@ describe("loadConfig", () => {
 			}));
 			process.chdir(cwd);
 
-			assert.deepEqual(loadConfig(), { askClaude: undefined, provider: { systemPromptPreset: "claude_code" } });
+			assert.deepEqual(loadConfig(), { askClaude: undefined, webSearch: undefined, provider: { systemPromptPreset: "claude_code" } });
 		} finally {
 			process.chdir(oldCwd);
 			rmSync(cwd, { recursive: true, force: true });
@@ -62,7 +62,7 @@ describe("loadConfig", () => {
 				provider: { plan: "max" },
 			}));
 
-			assert.deepEqual(loadConfig(), { askClaude: undefined, provider: { plan: "max", systemPromptPreset: "claude_code" } });
+			assert.deepEqual(loadConfig(), { askClaude: undefined, webSearch: undefined, provider: { plan: "max", systemPromptPreset: "claude_code" } });
 		} finally {
 			if (oldEnv === undefined) delete process.env.PI_CODING_AGENT_DIR;
 			else process.env.PI_CODING_AGENT_DIR = oldEnv;
@@ -80,7 +80,7 @@ describe("loadConfig", () => {
 		mkdirSync(getAgentDir(), { recursive: true });
 		for (const provider of [{}, { systemPromptPreset: "claude_code" }]) {
 			writeFileSync(join(getAgentDir(), "claude-bridge.json"), JSON.stringify({ provider }));
-			assert.deepEqual(loadConfig(), { askClaude: undefined, provider: { systemPromptPreset: "claude_code" } }, `${JSON.stringify(provider)} means on`);
+			assert.deepEqual(loadConfig(), { askClaude: undefined, webSearch: undefined, provider: { systemPromptPreset: "claude_code" } }, `${JSON.stringify(provider)} means on`);
 		}
 	}));
 
@@ -88,7 +88,7 @@ describe("loadConfig", () => {
 		mkdirSync(getAgentDir(), { recursive: true });
 		for (const off of [false, null]) {
 			writeFileSync(join(getAgentDir(), "claude-bridge.json"), JSON.stringify({ provider: { systemPromptPreset: off } }));
-			assert.deepEqual(loadConfig(), { askClaude: undefined, provider: {} }, `${JSON.stringify(off)} means off`);
+			assert.deepEqual(loadConfig(), { askClaude: undefined, webSearch: undefined, provider: {} }, `${JSON.stringify(off)} means off`);
 		}
 	}));
 

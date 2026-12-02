@@ -21,6 +21,7 @@ import { deleteSessionState, loadSessionState, saveSessionState } from "./sessio
 import { newAssistantOutput, QueryContext, type AssistantStep } from "./query-state.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
 import { claudeCodeSettings, globalConfigPath, loadConfig, type Config } from "./config.js";
+import { registerWebSearchTool } from "./web-search.js";
 import { collectCarriedAttachments } from "./attachments.js";
 import { createToolServer } from "./mcp-server.js";
 import { nonSystemMessages, toBridgeContext } from "./transcript.js";
@@ -2480,4 +2481,6 @@ export default function (pi: ExtensionAPI) {
 	// holds no session state, so the latest activation's copy serves every session,
 	// including ones that outlive it. Its config (executable, long context) wins too.
 	registerApiProvider({ api: "claude-bridge", stream: streamDirectCall, streamSimple: streamDirectCall });
+
+	if (config.webSearch?.enabled) registerWebSearchTool(pi, config.webSearch, providerSettings.pathToClaudeCodeExecutable);
 }
