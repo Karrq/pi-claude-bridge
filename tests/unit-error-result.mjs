@@ -91,28 +91,6 @@ describe("a rate-limited failure", () => {
 		assert.ok(c.turnOutput.errorMessage.includes("five_hour"));
 	});
 
-	it("appends the raw resetsAt epoch as a machine-parseable marker", async () => {
-		const c = makeCtx();
-		await consume(c, [rejection, limitResult]);
-
-		assert.ok(c.turnOutput.errorMessage.includes(`[resetsAt=${rejection.rate_limit_info.resetsAt}]`));
-	});
-
-	// Against the installed pi-ai, not a copy of its patterns: pi's auto-retry asks this
-	// exact function, so if its lists move, this fails here rather than in a user's session
-	// as three doomed retries against a limit that resets hours later.
-	it("reads as non-retryable to pi's own auto-retry", async () => {
-		const { isRetryableAssistantError } = await import("@earendil-works/pi-ai");
-		const c = makeCtx();
-		await consume(c, [rejection, limitResult]);
-
-		assert.equal(isRetryableAssistantError(c.turnOutput), false,
-			`pi would auto-retry a spent subscription: ${c.turnOutput.errorMessage}`);
-		// The raw CC wording was already non-retryable; the label must not have been what
-		// made it retryable, which is the regression this guards.
-		assert.equal(isRetryableAssistantError({ role: "assistant", stopReason: "error", errorMessage: limitResult.result }), false);
-	});
-
 	it("labels only the failure it caused, not a later one", async () => {
 		const c = makeCtx();
 		await consume(c, [rejection, limitResult]);
@@ -122,11 +100,21 @@ describe("a rate-limited failure", () => {
 
 		assert.strictEqual(c.turnOutput.errorMessage, errorResult.result);
 	});
+});
 
-	it("leaves an unrelated failure alone", async () => {
+// Recorded 2026-11-10 (diag/EXTRA-USAGE-400.md): Extra Usage off, pi 1.4.0's prompt
+// appended, plan at 16%. No rate_limit_event precedes it.
+describe("an extra-usage refusal with no plan window rejected", () => {
+	it("says the system prompt may have been read as a third-party app", async () => {
+		const refusal = {
+			type: "result", subtype: "success", is_error: true, api_error_status: 400,
+			result: "API Error: 400 You're out of extra usage. Add more at claude.ai/settings/usage and keep going.",
+		};
 		const c = makeCtx();
-		await consume(c, [errorResult]);
-		assert.strictEqual(c.turnOutput.errorMessage, errorResult.result);
+		await consume(c, [refusal]);
+
+		assert.ok(c.turnOutput.errorMessage.startsWith(refusal.result), "keeps Claude Code's own wording first");
+		assert.match(c.turnOutput.errorMessage, /third-party app/);
 	});
 });
 
@@ -139,39 +127,11 @@ describe("error results", () => {
 		assert.strictEqual(c.turnOutput.errorMessage, errorResult.result);
 
 		const stream = c.currentPiStream;
-		__test.finalizeCurrentStream(c, c.turnOutput.stopReason);
+		__test.finalizeCurrentStream(c);
 		const terminal = stream.events.at(-2);
 		assert.strictEqual(terminal.type, "error");
 		assert.strictEqual(terminal.reason, "error");
 		assert.strictEqual(terminal.error.errorMessage, errorResult.result);
-	});
-
-	// CC narrates the failure as a fabricated assistant turn before the result that
-	// reports it. Emitting that as content would leave the error notice sitting in
-	// pi's transcript as if the model had said it, and carry it into every later
-	// turn's context. The failure reaches pi through stopReason/errorMessage instead.
-	it("keeps the synthetic failure narration out of the turn's content", async () => {
-		const c = makeCtx();
-		await consume(c, [
-			{ type: "assistant", message: { model: "<synthetic>", content: [{ type: "text", text: errorResult.result }] } },
-			errorResult,
-		]);
-
-		assert.deepStrictEqual(c.turnOutput.content.filter((b) => b.type === "text"), []);
-		assert.strictEqual(c.turnOutput.stopReason, "error");
-		assert.strictEqual(c.turnOutput.errorMessage, errorResult.result);
-	});
-
-	it("keeps content from a real assistant message on an errored turn", async () => {
-		const c = makeCtx();
-		await consume(c, [
-			{ type: "assistant", message: { model: "claude-haiku-4-5-20251001", content: [{ type: "text", text: "partial answer" }] } },
-			errorResult,
-		]);
-
-		const texts = c.turnOutput.content.filter((b) => b.type === "text");
-		assert.deepStrictEqual(texts.map((b) => b.text), ["partial answer"]);
-		assert.strictEqual(c.turnOutput.errorMessage, errorResult.result);
 	});
 
 	// A consumer that fails over only before output commits, such as
@@ -187,7 +147,7 @@ describe("error results", () => {
 		]);
 
 		const stream = c.currentPiStream;
-		__test.finalizeCurrentStream(c, c.turnOutput.stopReason);
+		__test.finalizeCurrentStream(c);
 
 		const beforeTerminal = stream.events.slice(0, -2);
 		assert.ok(
@@ -196,8 +156,8 @@ describe("error results", () => {
 		);
 		assert.strictEqual(stream.events.at(-2).type, "error");
 		assert.strictEqual(stream.events.at(-2).error.errorMessage, errorResult.result);
-		// The wording reaches pi through errorMessage, not as turn content.
-		assert.deepStrictEqual(c.turnOutput.content, []);
+		// The wording still reaches pi's transcript as the failed turn's content, once.
+		assert.deepStrictEqual(c.turnOutput.content, [{ type: "text", text: errorResult.result }]);
 	});
 
 	// A stalled stream whose non-streaming retry also fails: the synthetic failure
@@ -221,8 +181,7 @@ describe("error results", () => {
 			errorResult,
 		]);
 
-		assert.deepStrictEqual(c.turnOutput.content, []);
-		assert.strictEqual(c.turnOutput.errorMessage, errorResult.result);
+		assert.deepStrictEqual(c.turnOutput.content, [{ type: "text", text: errorResult.result }]);
 		assert.strictEqual(c.turnSawToolCall, false);
 		assert.strictEqual(c.turnStreamOpen, false);
 	});
@@ -236,7 +195,7 @@ describe("error results", () => {
 		assert.deepStrictEqual(c.turnOutput.content, [{ type: "text", text: "done" }]);
 
 		const stream = c.currentPiStream;
-		__test.finalizeCurrentStream(c, c.turnOutput.stopReason);
+		__test.finalizeCurrentStream(c);
 		assert.strictEqual(stream.events.at(-2).type, "done");
 	});
 

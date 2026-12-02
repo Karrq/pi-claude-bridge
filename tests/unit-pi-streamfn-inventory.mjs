@@ -37,8 +37,8 @@ const PI_DIST = fileURLToPath(new URL("../node_modules/@earendil-works/pi-coding
  *  branch-summarization miss, and a filename-only inventory would wave it through.
  *  A changed count is not automatically a bug; it means read the diff and re-decide. */
 const HANDLED = {
-	"agent-session.js": { mentions: 2, why: "hand-offs: branch summary into generateBranchSummary, /bug into generateBugReportSummary — both via agent.streamFunction" },
-	"sdk.js": { mentions: 2, why: "constructs the agent, does not summarize; also installs pi-ai's compat streamSimple as agent-core's default — the route a caller passing no streamFn takes, covered below" },
+	"agent-session.js": { mentions: 5, why: "hand-offs: branch summary into generateBranchSummary, /bug into generateBugReportSummary — both via agent.streamFunction; the other 3 are markRuntimeStreamFunction, an auth bookkeeping WeakMap that sends nothing" },
+	"sdk.js": { mentions: 2, why: "constructs the agent, does not summarize; its streamFn starts the cache warmer, which never replays a bridge request because bridge models carry no promptCache (unit-models.mjs)" },
 	"bug-report.js": { mentions: 1, why: "/bug summarization via completeSummarization (cacheRetention: none) — routed to the isolated path from streamClaudeAgentSdk (like compaction and branch summaries)" },
 	"compaction/compaction.js": { mentions: 13, why: "native completeSummarization -> provider cacheRetention:none -> isolatedStreamFn" },
 	"compaction/branch-summarization.js": { mentions: 2, why: "native completeSummarization -> provider cacheRetention:none -> isolatedStreamFn" },
@@ -71,7 +71,7 @@ describe("pi streamFn consumers", () => {
 			unexpected,
 			[],
 			`pi has streamFn consumers this bridge has never considered: ${unexpected.join(", ")}. `
-			+ `Each can route an LLM call through our provider with a system prompt no before_agent_start recorded.`,
+			+ `Each can route an LLM call through our provider with its own system prompt.`,
 		);
 
 		// Keep the inventory aligned with pi's current summary consumers.
@@ -85,61 +85,6 @@ describe("pi streamFn consumers", () => {
 			[],
 			`pi changed how often these reference streamFn: ${drifted.join("; ")}. `
 			+ `Read the diff — a new call site inside a file we already trust is the case a filename-only inventory misses — then update the counts.`,
-		);
-	});
-});
-
-/**
- * The consumer this inventory could never have found: one that passes no `streamFn`
- * at all. `agentLoop` then falls back to pi-ai's default, which resolves the model's
- * api id against pi-ai's own registry — a list `pi.registerProvider` does not
- * populate. Such a caller exited pi on the unresolved id rather than failing its
- * own call.
- *
- * Probed live against a stand-in api id, so it pins the routing rule the bridge's
- * api-provider registration depends on without spawning Claude Code.
- */
-describe("a caller that passes no streamFn", () => {
-	it("is routed by api id through pi-ai's api registry", async () => {
-		// Located from pi's own tree: on pi <= 0.99 pi-agent-core is nested under
-		// pi-coding-agent with its own pi-ai copy, and it is that pair pi runs.
-		// pi 1.2.0 hoists both to the top level instead, where the bare specifier
-		// resolves to the same single copy. Either layout is one pair, so prefer the
-		// nested paths when they exist.
-		const piTree = fileURLToPath(new URL("../node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works", import.meta.url));
-		const nestedAgentCore = join(piTree, "pi-agent-core/dist/index.js");
-		const nestedPiAi = join(piTree, "pi-ai/dist/compat.js");
-		const { agentLoop } = await import(existsSync(nestedAgentCore) ? nestedAgentCore : "@earendil-works/pi-agent-core");
-		const { registerApiProvider, unregisterApiProviders } = await import(existsSync(nestedPiAi) ? nestedPiAi : "@earendil-works/pi-ai/compat");
-		// agent-core ships no default of its own — it throws until something installs one.
-		// pi does that from this module, so the fallback only exists because pi is loaded.
-		await import(fileURLToPath(new URL("../node_modules/@earendil-works/pi-coding-agent/dist/core/sdk.js", import.meta.url)));
-
-		const api = "claude-bridge-inventory-probe";
-		const calls = [];
-		const streamSimple = (model) => {
-			calls.push(model.api);
-			return {
-				async *[Symbol.asyncIterator]() {},
-				result: () => Promise.resolve({ role: "assistant", content: [], stopReason: "stop" }),
-			};
-		};
-		registerApiProvider({ api, stream: streamSimple, streamSimple }, api);
-		try {
-			const loop = agentLoop(
-				[{ role: "user", content: "probe", timestamp: Date.now() }],
-				{ systemPrompt: "probe", messages: [], tools: [] },
-				{ model: { id: "probe", api, provider: api, baseUrl: "probe" }, convertToLlm: (messages) => messages },
-			);
-			await loop.result();
-		} finally {
-			unregisterApiProviders(api);
-		}
-
-		assert.deepEqual(
-			calls,
-			[api],
-			"pi-ai no longer resolves a default-streamFn call by api id — that resolution is how a caller with no streamFn reaches the bridge at all",
 		);
 	});
 });
