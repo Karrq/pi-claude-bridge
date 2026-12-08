@@ -3,7 +3,7 @@ import { getModels, registerApiProvider } from "@earendil-works/pi-ai/compat";
 import { isToolCallEventType, VERSION as PI_VERSION, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { query, type EffortLevel, type SDKMessage, type SettingSource, type ThinkingConfig } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam } from "@anthropic-ai/sdk/resources";
-import { createSession, deleteSession, getSessionPath } from "cc-session-io";
+import { createSession, deleteSession, getSessionPath, type AssistantRecord } from "cc-session-io";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
 import { dirname } from "path";
@@ -16,7 +16,7 @@ import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
 import { digestMessage, digestMessages } from "./message-digests.js";
-import { compareHistory, copyRecording, importHistory, LiveRecording, type Recording, type SessionState } from "./session-sync.js";
+import { compareHistory, copyRecording, importHistory, LiveRecording, visibleReply, type Recording, type SessionState } from "./session-sync.js";
 import { deleteSessionState, loadSessionState, saveSessionState } from "./session-store.js";
 import { newAssistantOutput, QueryContext, type AssistantStep } from "./query-state.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
@@ -669,7 +669,7 @@ function syncSharedSession(
 	let row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId || promptChanged ? 3
 		: cwdChanged ? 5
 		: compared.equal && !state.dirtyTail ? 4 : !compared.cutCount ? 5 : compared.cutCount === priors.length ? 6 : 7;
-	const lastPrior = inlinePrompt === undefined ? undefined : [...priors].reverse().find((m) => m.role !== "assistant" || m.content.length > 0);
+	const lastPrior = inlinePrompt === undefined ? undefined : [...priors].reverse().find((m) => m.role !== "assistant" || visibleReply(m.content));
 	const mayInline = lastPrior !== undefined && lastPrior.role !== "assistant";
 	// An inline prompt needs a fresh file: reuse may include a later CC reply,
 	// and a fork's resumeSessionAt suppresses interrupted-prompt resume (#274).
@@ -721,7 +721,7 @@ function syncSharedSession(
 	// result. Decide from the records CC will read, not the last pi message.
 	let inlinePromptUuid: string | undefined;
 	if (mayInline) {
-		const tail = [...prefix, ...session.records].reverse().find((r) => r.type === "user" || r.type === "assistant");
+		const tail = [...prefix, ...session.records].reverse().find((r) => r.type === "user" || (r.type === "assistant" && visibleReply((r as AssistantRecord).message.content)));
 		if (tail?.type === "user") inlinePromptUuid = session.addUserMessage(inlinePrompt);
 	}
 	if (!parentUuid) session.save();
@@ -1211,7 +1211,7 @@ function recordAssistantEmission(c: QueryContext): void {
 		const digest = digestMessage(output);
 		const toolCalls = output.content.filter((b) => b.type === "toolCall").map((b) => b.id);
 		const ids = c.turnAssistantIds.length ? [...c.turnAssistantIds] : [id];
-		step.emitted = { digest, index: c.recording.assistant(digest, toolCalls, undefined, output.content.length > 0), template: { ...output, content: [] }, ids };
+		step.emitted = { digest, index: c.recording.assistant(digest, toolCalls, undefined, output.content.length > 0, !visibleReply(output.content)), template: { ...output, content: [] }, ids };
 		for (const apiId of ids) {
 			const part = c.assistantSteps.get(apiId);
 			if (part) part.emitted = step.emitted;
@@ -1937,8 +1937,20 @@ export type ProviderMcpServers = NonNullable<ProviderQueryOptions["mcpServers"]>
  * query keep its stdin open across later turns (#172); `thinking-display` makes a
  * thinking model stream its thinking.
  */
-export function buildProviderExtraArgs(effort: EffortLevel | undefined): Record<string, string | null> {
+export function buildProviderExtraArgs(effort: EffortLevel | undefined, awaitInitialize = false): Record<string, string | null> {
 	const extraArgs: Record<string, string | null> = { "replay-user-messages": null };
+	// An inline resume starts during CC's startup, and can reach the API before CC
+	// reads the SDK's initialize, which registers pi's tools (#306). This flag makes
+	// CC read initialize first. The SDK only adds it itself when neither a custom
+	// spawn nor an executable is set, and we set both.
+	// This works because initialize already lists pi's tools: the SDK asks our MCP
+	// server for them and waits up to 250ms. Our tools/list handler answers
+	// synchronously, so it always makes it. If the handler ever becomes async, or
+	// CLAUDE_AGENT_SDK_DISABLE_MCP_MANIFESTS=1 is set in pi's environment, CC fetches
+	// the tools later and an inline resume can again start without them. Declaring
+	// the server up front fixed that in a probe on CC 2.1.321:
+	// --mcp-config '{"mcpServers":{"custom-tools":{"type":"sdk","name":"custom-tools"}}}'
+	if (awaitInitialize) extraArgs["await-initialize"] = null;
 	// Opus 4.7 defaults thinking.display to "omitted" (empty thinking text in stream).
 	// Force summarized so thinking_delta events arrive. See anthropics/claude-agent-sdk-python#830.
 	if (effort) extraArgs["thinking-display"] = "summarized";
@@ -1968,6 +1980,8 @@ export function buildProviderQueryOptions(p: {
 	effort?: EffortLevel;
 	thinking?: ThinkingConfig;
 	resumeSessionId?: string;
+	/** Inline resumes only: make CC read the SDK's initialize before its first request (#306). */
+	awaitInitialize?: boolean;
 }): ProviderQueryOptions {
 	// MCP auto-loading suppression: CC reads MCP servers from ~/.claude.json (top-level
 	// + per-project) and .mcp.json. Since pi executes tools (not CC), those are pure
@@ -2005,7 +2019,7 @@ export function buildProviderQueryOptions(p: {
 			: p.systemPrompt ?? undefined,
 		model: p.cliModel,
 		strictMcpConfig: providerSettings.strictMcpConfig !== false,
-		extraArgs: buildProviderExtraArgs(p.effort),
+		extraArgs: buildProviderExtraArgs(p.effort, p.awaitInitialize),
 		...(p.effort ? { effort: p.effort } : {}),
 		...(p.thinking ? { thinking: p.thinking } : {}),
 		...(p.mcpServers ? { mcpServers: p.mcpServers } : {}),
@@ -2301,6 +2315,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				effort,
 				thinking,
 				resumeSessionId: resumeSessionId ?? undefined,
+				awaitInitialize: !!inlinePromptUuid,
 			}),
 			...(syncResult.forkAt ? { forkSession: true, resumeSessionAt: syncResult.forkAt } : {}),
 			// --session-id names a fresh launch or a fork's target; a prewritten
